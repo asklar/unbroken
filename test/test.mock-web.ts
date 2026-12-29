@@ -1,4 +1,4 @@
-import { describe, it, before, after } from "node:test";
+import { describe, it, before, beforeEach, after } from "node:test";
 import assert from "node:assert";
 import * as http from "node:http";
 import * as fs from "node:fs";
@@ -13,12 +13,13 @@ const MOCK_PORT = 9876;
 const MOCK_BASE = `http://localhost:${MOCK_PORT}`;
 
 let server: http.Server;
+const requestCounts = new Map<string, number>();
 
 function createMockServer(): http.Server {
-  let throttleRequestCount = 0;
-
   return http.createServer((req, res) => {
     const url = req.url || "/";
+    const count = (requestCounts.get(url) ?? 0) + 1;
+    requestCounts.set(url, count);
 
     if (url === "/ok") {
       res.writeHead(200, { "Content-Type": "text/html" });
@@ -32,9 +33,22 @@ function createMockServer(): http.Server {
     } else if (url === "/forbidden") {
       res.writeHead(403, { "Content-Type": "text/html" });
       res.end("Forbidden");
+    } else if (url === "/retry-520" || url === "/retry-521") {
+      const status = url === "/retry-520" ? 520 : 521;
+      res.writeHead(count === 1 ? status : 200);
+      res.end();
+    } else if (url === "/persistent-error") {
+      res.writeHead(count === 1 ? 429 : 521);
+      res.end();
+    } else if (url === "/offline-after-520") {
+      if (count === 1) {
+        res.writeHead(520);
+        res.end();
+      } else {
+        res.destroy();
+      }
     } else if (url === "/throttle") {
-      throttleRequestCount++;
-      if (throttleRequestCount <= 2) {
+      if (count <= 2) {
         res.writeHead(429, {
           "Content-Type": "text/html",
           "retry-after": "1",
@@ -42,7 +56,6 @@ function createMockServer(): http.Server {
         res.end("Too Many Requests");
       } else {
         // Succeed after 2 retries
-        throttleRequestCount = 0;
         res.writeHead(200, { "Content-Type": "text/html" });
         res.end("OK");
       }
@@ -94,6 +107,8 @@ describe("network tests (mocked)", () => {
     });
   });
 
+  beforeEach(() => requestCounts.clear());
+
   after(async () => {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -117,6 +132,7 @@ describe("network tests (mocked)", () => {
     const checker = new Checker({ dir, superquiet: true } as Options);
     const errors = await checker.Process();
     assert.strictEqual(errors, 1);
+    assert.strictEqual(requestCounts.get("/not-found"), 1);
   });
 
   it("detects server errors (500)", async () => {
@@ -127,6 +143,7 @@ describe("network tests (mocked)", () => {
     const checker = new Checker({ dir, superquiet: true } as Options);
     const errors = await checker.Process();
     assert.strictEqual(errors, 1);
+    assert.strictEqual(requestCounts.get("/server-error"), 1);
   });
 
   it("detects forbidden URLs (403)", async () => {
@@ -163,6 +180,40 @@ describe("network tests (mocked)", () => {
     const checker = new Checker({ dir, superquiet: true } as Options);
     const errors = await checker.Process();
     assert.strictEqual(errors, 0, "Should succeed after retries");
+  });
+
+  for (const status of [520, 521]) {
+    it(`retries HTTP ${status} and caches the successful response`, async () => {
+      const url = `${MOCK_BASE}/retry-${status}`;
+      const dir = createTempMarkdown(
+        `url-retry-${status}`,
+        `[First](${url})\n[Second](${url})\n`
+      );
+      const checker = new Checker({ dir, superquiet: true } as Options);
+      assert.strictEqual(await checker.Process(), 0);
+      assert.strictEqual(requestCounts.get(`/retry-${status}`), 2);
+    });
+  }
+
+  it("shares the retry limit across statuses and caches the final error", async () => {
+    const url = `${MOCK_BASE}/persistent-error`;
+    const dir = createTempMarkdown("url-persistent", `[Link](${url})\n`);
+    const checker = new Checker({ dir, superquiet: true } as Options);
+    assert.strictEqual(await checker.Process(), 1);
+    assert.strictEqual(requestCounts.get("/persistent-error"), 5);
+    assert.strictEqual(checker.urlCache[url], 521);
+    assert.match(checker.errors[0], /\(HTTP 521\)$/);
+  });
+
+  it("finishes duplicate links when retries get no response", async () => {
+    const url = `${MOCK_BASE}/offline-after-520`;
+    const dir = createTempMarkdown(
+      "url-offline",
+      `[First](${url})\n[Second](${url})\n`
+    );
+    const checker = new Checker({ dir, superquiet: true } as Options);
+    assert.strictEqual(await checker.Process(), 2);
+    assert.strictEqual(requestCounts.get("/offline-after-520"), 5);
   });
 
   it("sends default user-agent header", async () => {
@@ -246,5 +297,6 @@ describe("network tests (mocked)", () => {
     const checker = new Checker({ dir, superquiet: true } as Options);
     const errors = await checker.Process();
     assert.strictEqual(errors, 0);
+    assert.strictEqual(requestCounts.get("/throttle"), 1);
   });
 });
