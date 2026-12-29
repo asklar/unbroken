@@ -1,14 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import timers from "node:timers/promises";
 import chalk from "chalk";
 import axios from "axios";
 import micromatch from "micromatch";
 import { OptionDefinition } from "command-line-usage";
 const readdir = fs.promises.readdir;
-
-async function msleep(n: number) {
-  return new Promise((resolve) => setTimeout(resolve, n));
-}
 
 const DefaultUserAgent = "Mozilla/5.0 (compatible; unbroken/1.0; +https://github.com/asklar/unbroken)";
 
@@ -306,6 +303,8 @@ export class Checker {
 
   private async ValidateURL(name: string, value: string, filePath: string) {
     const maxIterations = 5;
+    const maxTransientDelayMs = 1000;
+    const pending = 0; // -1 already means all attempts finished without a response.
     const ignoring429 =
       this.suppressions.findIndex((x) => x === "HTTP/429") !== -1;
     const relativeFilePath = Checker.normalizeSlashes(
@@ -316,8 +315,8 @@ export class Checker {
       value in this.urlCache ? this.urlCache[value] : undefined;
 
     // spin while pending validates finish
-    while (result === -1) {
-      await msleep(100);
+    while (result === pending) {
+      await timers.setTimeout(100);
       result = this.urlCache[value];
     }
 
@@ -326,7 +325,7 @@ export class Checker {
       return true;
     } else if (result === undefined) {
       // No previous result, actually check URL
-      this.urlCache[value] = -1; // block other validates until this is finshed
+      this.urlCache[value] = pending;
       this.log(`Verifying ${value} for ${relativeFilePath}`);
       for (let i = 0; i < maxIterations; i++) {
         if (i > 0) {
@@ -347,40 +346,36 @@ export class Checker {
             break;
           }
         } catch (e: unknown) {
-          let sleepSeconds = 0;
-          if (
-            axios.isAxiosError(e) &&
-            e.response !== undefined
-          ) {
-            if (
-              e.response.status !== 429 ||
-              (e.response.status === 429 && ignoring429)
-            ) {
-              // An actual error (or a 429 we're ignoring), save status and bail
-              result = e.response.status;
+          let delayMs = 100;
+          if (axios.isAxiosError(e) && e.response !== undefined) {
+            const { status, headers } = e.response;
+            const transient = status === 520 || status === 521;
+            const retryable = transient || (status === 429 && !ignoring429);
+            if (!retryable || i + 1 === maxIterations) {
+              // Cache the final HTTP status, even when we exhaust the retries.
+              result = status;
               break;
-            } else {
-              // Being throttled with HTTP/429
-              const retryAfterHeader = e.response.headers["retry-after"];
-              const retryAfterSeconds = typeof retryAfterHeader === "string"
-                ? parseInt(retryAfterHeader)
-                : 0;
-
-              sleepSeconds = ((i + 1) / maxIterations) * retryAfterSeconds;
-
-              // we aren't ignoring HTTP/429... try again after sleeping
-              this.log(
-                `HTTP/429 for ${value}, requested retry after ${retryAfterSeconds}s, sleeping for ${sleepSeconds}s`
-              );
             }
+
+            const retryAfterHeader = headers["retry-after"];
+            const retryAfterSeconds = typeof retryAfterHeader === "string"
+              ? parseInt(retryAfterHeader)
+              : 0;
+
+            delayMs += ((i + 1) / maxIterations) * retryAfterSeconds * 1000;
+            if (transient) {
+              delayMs = Math.min(delayMs, maxTransientDelayMs);
+            }
+            this.log(
+              `HTTP/${status} for ${value}, requested retry after ${retryAfterSeconds}s, sleeping for ${delayMs}ms`
+            );
           }
-          await msleep(100 + sleepSeconds * 1000);
+          await timers.setTimeout(delayMs);
         } // catch
       } // for
     } // else if
 
-    // Normalize result to -1 sentinal if we hit the max retries
-    result = result === undefined ? -1 : result;
+    result ??= -1;
 
     // Save result
     this.urlCache[value] = result;
