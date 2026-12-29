@@ -3,6 +3,7 @@ import assert from "node:assert";
 import * as http from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import timers from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Checker, Options } from "../lib/checker.js";
 
@@ -38,7 +39,14 @@ function createMockServer(): http.Server {
       res.writeHead(count === 1 ? status : 200);
       res.end();
     } else if (url === "/persistent-error") {
-      res.writeHead(count === 1 ? 429 : 521);
+      const [status, retryAfter] = [
+        [429, 600],
+        [520, 600],
+        [521, 600],
+        [521, 1],
+        [521, 600],
+      ][count - 1];
+      res.writeHead(status, { "Retry-After": retryAfter });
       res.end();
     } else if (url === "/offline-after-520") {
       if (count === 1) {
@@ -195,12 +203,18 @@ describe("network tests (mocked)", () => {
     });
   }
 
-  it("shares the retry limit across statuses and caches the final error", async () => {
+  it("caps only 520/521 delays and caches the final error after five attempts", async (t) => {
+    // Record the requested waits without actually sleeping for several minutes.
+    const timer = t.mock.method(timers, "setTimeout", async () => {});
     const url = `${MOCK_BASE}/persistent-error`;
     const dir = createTempMarkdown("url-persistent", `[Link](${url})\n`);
     const checker = new Checker({ dir, superquiet: true } as Options);
     assert.strictEqual(await checker.Process(), 1);
     assert.strictEqual(requestCounts.get("/persistent-error"), 5);
+    assert.deepStrictEqual(
+      timer.mock.calls.map((call) => call.arguments[0]),
+      [120100, 1000, 1000, 900]
+    );
     assert.strictEqual(checker.urlCache[url], 521);
     assert.match(checker.errors[0], /\(HTTP 521\)$/);
   });

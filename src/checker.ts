@@ -1,14 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import timers from "node:timers/promises";
 import chalk from "chalk";
 import axios from "axios";
 import micromatch from "micromatch";
 import { OptionDefinition } from "command-line-usage";
 const readdir = fs.promises.readdir;
-
-async function msleep(n: number) {
-  return new Promise((resolve) => setTimeout(resolve, n));
-}
 
 const DefaultUserAgent = "Mozilla/5.0 (compatible; unbroken/1.0; +https://github.com/asklar/unbroken)";
 
@@ -306,6 +303,7 @@ export class Checker {
 
   private async ValidateURL(name: string, value: string, filePath: string) {
     const maxIterations = 5;
+    const maxTransientDelayMs = 1000;
     const pending = 0; // -1 already means all attempts finished without a response.
     const ignoring429 =
       this.suppressions.findIndex((x) => x === "HTTP/429") !== -1;
@@ -318,7 +316,7 @@ export class Checker {
 
     // spin while pending validates finish
     while (result === pending) {
-      await msleep(100);
+      await timers.setTimeout(100);
       result = this.urlCache[value];
     }
 
@@ -348,11 +346,11 @@ export class Checker {
             break;
           }
         } catch (e: unknown) {
-          let sleepSeconds = 0;
+          let delayMs = 100;
           if (axios.isAxiosError(e) && e.response !== undefined) {
             const { status, headers } = e.response;
-            const retryable =
-              (status === 429 && !ignoring429) || status === 520 || status === 521;
+            const transient = status === 520 || status === 521;
+            const retryable = transient || (status === 429 && !ignoring429);
             if (!retryable || i + 1 === maxIterations) {
               // Cache the final HTTP status, even when we exhaust the retries.
               result = status;
@@ -364,12 +362,15 @@ export class Checker {
               ? parseInt(retryAfterHeader)
               : 0;
 
-            sleepSeconds = ((i + 1) / maxIterations) * retryAfterSeconds;
+            delayMs += ((i + 1) / maxIterations) * retryAfterSeconds * 1000;
+            if (transient) {
+              delayMs = Math.min(delayMs, maxTransientDelayMs);
+            }
             this.log(
-              `HTTP/${status} for ${value}, requested retry after ${retryAfterSeconds}s, sleeping for ${sleepSeconds}s`
+              `HTTP/${status} for ${value}, requested retry after ${retryAfterSeconds}s, sleeping for ${delayMs}ms`
             );
           }
-          await msleep(100 + sleepSeconds * 1000);
+          await timers.setTimeout(delayMs);
         } // catch
       } // for
     } // else if
